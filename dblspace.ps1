@@ -251,6 +251,8 @@ function Get-LocalTempDir {
 function Is-LosslessTrack($st) {
   $cn = [string]$st.codec_name
   $pr = if ($st.profile) { [string]$st.profile } else { '' }
+  $ch = if ($st.channels) { [int]$st.channels } else { 2 }
+  if ($cn -eq 'flac' -and $ch -le 1) { return $false }  # mono FLAC is already tiny (~160-260 kbps)
   if ($cn -match '^(truehd|mlp|flac|pcm_)') { return $true }
   if ($cn -eq 'dts' -and $pr -match 'MA|HRA') { return $true }
   return $false
@@ -771,6 +773,17 @@ function Run-Optimize {
       Remove-Item -LiteralPath $localOut -Force -EA SilentlyContinue
       $remainingBytes -= [int64]$p.origSize
       $failed++; continue
+    }
+    if ($newSize -ge [int64]$p.origSize) {
+      $growMB = [math]::Round(($newSize - [int64]$p.origSize) / 1MB, 1)
+      Write-Host ("  SKIP (not smaller: +{0} MB) - keeping original untouched" -f $growMB) -ForegroundColor Yellow
+      Log-Line "SKIP_NO_SAVINGS | $($p.mode) | $titleKey | diff=+${growMB}MB"
+      Remove-Item -LiteralPath $localOut -Force -EA SilentlyContinue
+      $path | Add-Content $donePath -Encoding UTF8
+      [void]$completed.paths.Add($path)
+      [void]$completed.titles.Add($titleKey)
+      $remainingBytes = [math]::Max([int64]0, $remainingBytes - [int64]$p.origSize)
+      $skipped++; continue
     }
 
     # Staged atomic swap: upload -> byte-verify -> rename original to .bak -> rename new into place -> remove .bak

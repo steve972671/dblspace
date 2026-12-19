@@ -221,6 +221,9 @@ def track_bytes(st, dur):
 def is_lossless(st):
     cn = st.get("codec_name", "")
     pr = st.get("profile", "") or ""
+    ch = to_int(st.get("channels"), 2)
+    if cn == "flac" and ch <= 1:
+        return False  # mono FLAC is already tiny (~160-260 kbps)
     return bool(re.match(r"^(truehd|mlp|flac|pcm_)", cn)) or (cn == "dts" and bool(re.search(r"MA|HRA", pr)))
 
 
@@ -776,6 +779,18 @@ def run_optimize():
             remove_quiet(local_out)
             remaining -= orig_size
             failed += 1
+            continue
+        if new_size >= orig_size:
+            grow_mb = (new_size - orig_size) / MB
+            print("  SKIP (not smaller: +%.1f MB) - keeping original untouched" % grow_mb)
+            log_line("SKIP_NO_SAVINGS | %s | %s | diff=+%.1fMB" % (p["mode"], title_key, grow_mb))
+            remove_quiet(local_out)
+            with open(DONE_PATH, "a", encoding="utf-8") as df:
+                df.write(path + "\n")
+            done_paths.add(path_key(path))
+            done_titles.add(title_key.lower())
+            remaining = max(0, remaining - orig_size)
+            skipped += 1
             continue
 
         # Staged atomic swap: upload -> byte-verify -> rename original to .bak -> move new into place -> remove .bak
