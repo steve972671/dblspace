@@ -287,13 +287,13 @@ function Run-Scan {
           path      = $x.path
           title     = $x.title
           year      = $x.year
-          origLang  = if ($x.origLang) { [string]$x.origLang } else { 'English' }
+          origLang  = if ($x.origLang) { [string]$x.origLang } else { 'Unknown' }
           rt        = if ($x.rt) { [double]$x.rt } else { 100 }
           codecHint = if ($x.codec) { [string]$x.codec } else { '' }
         }
       } else {
         if ($x.codec -and -not $byPath[$k].codecHint) { $byPath[$k].codecHint = [string]$x.codec }
-        if ($x.origLang -and $byPath[$k].origLang -eq 'English' -and $x.origLang -ne 'English') { $byPath[$k].origLang = [string]$x.origLang }
+        if ($x.origLang -and ($byPath[$k].origLang -eq 'Unknown' -or ($byPath[$k].origLang -eq 'English' -and $x.origLang -ne 'English'))) { $byPath[$k].origLang = [string]$x.origLang }
       }
     }
     if ($optForeignDubs) {
@@ -415,24 +415,26 @@ function Run-Scan {
     # so a foreign film whose only English track is a commentary never loses its original audio.
     if ($optForeignDubs -and $tracks.Count -gt 1) {
       $keepAudio = @($cfg.keepAudioLangs)
+      $primaryTrack = $tracks | Where-Object { -not $_.isComm } | Select-Object -First 1
+      $primaryLang = if ($primaryTrack) { $primaryTrack.lang } else { $tracks[0].lang }
       if ($origLower -eq 'english') {
         $hasNonCommEng = (@($tracks | Where-Object { ($_.lang -in $keepAudio) -and (-not $_.isComm) }).Count -gt 0)
         if ($hasNonCommEng) {
+          # Always preserve primary (Track 0 non-commentary) language so mislabeled foreign films keep native audio
+          $allowed = @($keepAudio) + @($primaryLang)
           foreach ($t in $tracks) {
-            if ($t.lang -notin $keepAudio) { $t.keep = $false; $t.dropReason = 'foreign dub' }
+            if ($t.lang -notin $allowed) { $t.keep = $false; $t.dropReason = 'foreign dub' }
           }
         }
       } elseif ($origCodes.Count -gt 0) {
-        $allowed = @($origCodes) + $keepAudio
+        $allowed = @($origCodes) + $keepAudio + @($primaryLang)
         if (@($tracks | Where-Object { ($_.lang -in $allowed) -and (-not $_.isComm) }).Count -ge 1) {
           foreach ($t in $tracks) {
             if ($t.lang -notin $allowed) { $t.keep = $false; $t.dropReason = 'extra dub' }
           }
         }
       } elseif ($origLower -eq 'unknown') {
-        # Plain folder mode: preserve first non-commentary track's language + keepAudioLangs + untagged
-        $primaryTrack = $tracks | Where-Object { -not $_.isComm } | Select-Object -First 1
-        $primaryLang = if ($primaryTrack) { $primaryTrack.lang } else { $tracks[0].lang }
+        # Plain folder mode or missing origLang: preserve first non-commentary track's language + keepAudioLangs + untagged
         $allowed = @($primaryLang) + $keepAudio + @('und')
         foreach ($t in $tracks) {
           if ($t.lang -notin $allowed) { $t.keep = $false; $t.dropReason = 'extra dub' }

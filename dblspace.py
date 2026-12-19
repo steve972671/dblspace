@@ -275,14 +275,14 @@ def gather_candidates():
             if k not in by_path:
                 by_path[k] = {
                     "path": x["path"], "title": x.get("title") or "", "year": to_int(x.get("year")),
-                    "origLang": str(x["origLang"]) if x.get("origLang") else "English",
+                    "origLang": str(x["origLang"]) if x.get("origLang") else "Unknown",
                     "rt": to_float(x.get("rt"), 100), "codecHint": str(x["codec"]) if x.get("codec") else "",
                 }
             else:
                 c = by_path[k]
                 if x.get("codec") and not c["codecHint"]:
                     c["codecHint"] = str(x["codec"])
-                if x.get("origLang") and c["origLang"] == "English" and x["origLang"] != "English":
+                if x.get("origLang") and (c["origLang"] == "Unknown" or (c["origLang"] == "English" and x["origLang"] != "English")):
                     c["origLang"] = str(x["origLang"])
 
         if S.foreign:
@@ -370,21 +370,24 @@ def analyze(info, m):
     # Only count NON-commentary tracks when deciding whether a preferred/allowed language exists,
     # so a foreign film whose only English track is a commentary never loses its original audio.
     if S.foreign and len(tracks) > 1:
+        primary = next((t for t in tracks if not t["isComm"]), tracks[0])
+        primary_lang = primary["lang"]
         if orig_lower == "english":
             if any(t["lang"] in keep_audio and not t["isComm"] for t in tracks):
+                # Always preserve primary (Track 0 non-commentary) language so mislabeled foreign films keep native audio
+                allowed = keep_audio + [primary_lang]
                 for t in tracks:
-                    if t["lang"] not in keep_audio:
+                    if t["lang"] not in allowed:
                         t["keep"], t["dropReason"] = False, "foreign dub"
         elif orig_codes:
-            allowed = orig_codes + keep_audio
+            allowed = orig_codes + keep_audio + [primary_lang]
             if any(t["lang"] in allowed and not t["isComm"] for t in tracks):
                 for t in tracks:
                     if t["lang"] not in allowed:
                         t["keep"], t["dropReason"] = False, "extra dub"
         elif orig_lower == "unknown":
-            # Plain folder mode: preserve first non-commentary track's language + keepAudioLangs + untagged
-            primary = next((t for t in tracks if not t["isComm"]), tracks[0])
-            allowed = [primary["lang"]] + keep_audio + ["und"]
+            # Plain folder mode or missing origLang: preserve first non-commentary track's language + keepAudioLangs + untagged
+            allowed = [primary_lang] + keep_audio + ["und"]
             for t in tracks:
                 if t["lang"] not in allowed:
                     t["keep"], t["dropReason"] = False, "extra dub"
