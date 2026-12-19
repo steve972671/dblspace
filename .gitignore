@@ -4,3 +4,5 @@ dblspace_done.txt
 dblspace.log
 *.opt_bak*
 *.opt_tmp*
+__pycache__/
+*.pyc
