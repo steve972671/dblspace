@@ -411,25 +411,28 @@ function Run-Scan {
     }
 
     # --- RULE A: Strip foreign dubs ---
+    # Only count NON-commentary tracks when deciding whether a preferred/allowed language exists,
+    # so a foreign film whose only English track is a commentary never loses its original audio.
     if ($optForeignDubs -and $tracks.Count -gt 1) {
       $keepAudio = @($cfg.keepAudioLangs)
       if ($origLower -eq 'english') {
-        $hasEng = (@($tracks | Where-Object { $_.lang -in $keepAudio }).Count -gt 0)
-        if ($hasEng) {
+        $hasNonCommEng = (@($tracks | Where-Object { ($_.lang -in $keepAudio) -and (-not $_.isComm) }).Count -gt 0)
+        if ($hasNonCommEng) {
           foreach ($t in $tracks) {
             if ($t.lang -notin $keepAudio) { $t.keep = $false; $t.dropReason = 'foreign dub' }
           }
         }
       } elseif ($origCodes.Count -gt 0) {
         $allowed = @($origCodes) + $keepAudio
-        if (@($tracks | Where-Object { $_.lang -in $allowed }).Count -ge 1) {
+        if (@($tracks | Where-Object { ($_.lang -in $allowed) -and (-not $_.isComm) }).Count -ge 1) {
           foreach ($t in $tracks) {
             if ($t.lang -notin $allowed) { $t.keep = $false; $t.dropReason = 'extra dub' }
           }
         }
       } elseif ($origLower -eq 'unknown') {
-        # Plain folder mode: preserve primary/first track's language + keepAudioLangs + untagged
-        $primaryLang = $tracks[0].lang
+        # Plain folder mode: preserve first non-commentary track's language + keepAudioLangs + untagged
+        $primaryTrack = $tracks | Where-Object { -not $_.isComm } | Select-Object -First 1
+        $primaryLang = if ($primaryTrack) { $primaryTrack.lang } else { $tracks[0].lang }
         $allowed = @($primaryLang) + $keepAudio + @('und')
         foreach ($t in $tracks) {
           if ($t.lang -notin $allowed) { $t.keep = $false; $t.dropReason = 'extra dub' }
@@ -437,9 +440,14 @@ function Run-Scan {
       }
     }
 
-    # Safety: never drop every audio track
+    # Safety: never drop every audio track, and never leave only commentary if a non-commentary track exists
     if (@($tracks | Where-Object { $_.keep }).Count -eq 0) {
       $tracks[0].keep = $true; $tracks[0].dropReason = ''
+    }
+    $hasAnyNonComm = (@($tracks | Where-Object { -not $_.isComm }).Count -gt 0)
+    if ($hasAnyNonComm -and @($tracks | Where-Object { $_.keep -and (-not $_.isComm) }).Count -eq 0) {
+      $bestMain = $tracks | Where-Object { -not $_.isComm } | Sort-Object -Property @{Expression='score';Descending=$true}, @{Expression='aIdx';Ascending=$true} | Select-Object -First 1
+      if ($bestMain) { $bestMain.keep = $true; $bestMain.dropReason = '' }
     }
 
     # --- RULE B: Strip commentary / redundant English tracks ---
