@@ -1,0 +1,20 @@
+{
+  "libraryPath": "D:\\Movies",
+  "radarrAuditPath": "",
+  "skipTitles": [],
+  "keepAudioLangs": [
+    "eng",
+    "en"
+  ],
+  "keepSubtitleLangs": [
+    "eng",
+    "en",
+    "spa",
+    "es",
+    "und"
+  ],
+  "preserveAtmos": true,
+  "preserveTimestamp": false,
+  "inPlaceTemp": false,
+  "defaultScanSource": "FOLDER"
+}
