@@ -16,5 +16,6 @@
   "preserveAtmos": true,
   "preserveTimestamp": false,
   "inPlaceTemp": false,
-  "defaultScanSource": "FOLDER"
+  "defaultScanSource": "FOLDER",
+  "minSaveMB": 100
 }

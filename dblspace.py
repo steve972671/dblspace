@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-dblspace v2.0 - One-pass FFmpeg audio optimizer for Plex / Jellyfin / Emby libraries.
+dblspace v2.1.0 - One-pass FFmpeg audio optimizer for Plex / Jellyfin / Emby libraries.
 
 Cross-platform (Linux / macOS / Unraid / TrueNAS / Windows), Python 3.8+ standard
-library only. Behaviour matches dblspace.ps1 v1.0.1 and shares the same
+library only. v2.1.0 ports the v2.2 improvements of the Windows optimizer and shares the same
 config.json, dblspace_plan.json, dblspace_done.txt and dblspace.log files.
 
 Reclaims storage without re-encoding video by combining audio track stripping
-(foreign dubs, commentaries, redundant tracks), optional subtitle filtering, and
-lossless-to-EAC3 conversion into a single streaming FFmpeg pass per file.
+(foreign dubs, commentaries, redundant tracks) and lossless-to-EAC3 conversion into a single streaming FFmpeg pass per file.
 """
 
 import argparse
+import glob
 import json
 import os
 import re
@@ -20,10 +20,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
+import urllib.error
+import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 from datetime import datetime
 
-VERSION = "2.0"
+VERSION = "2.1.0"
 MB = 1024 * 1024
 GB = 1024 * MB
 
@@ -50,9 +54,14 @@ LANG_MAP = {
 }
 
 # Patterns commonly used in track titles for commentary / descriptive audio
+# 'score' removed from commentary list: alternate musical scores (esp. silent films) are content, not commentary
 COMM_REGEX = re.compile(
-    r"commentary|director|cast|crew|critic|historian|isolated|score|descriptive|"
+    r"commentary|director|cast|crew|critic|historian|isolated|descriptive|"
     r"description|visually impaired|blind|trivia|bonus|interview|making", re.I)
+SCORE_REGEX = re.compile(
+    r"\b(score|music|musical|organ|piano|orchestra|quintet|quartet|ensemble|accompaniment|"
+    r"soundtrack|symphony|alloy orchestra|mont alto)\b", re.I)
+SILENT_ERA_END = 1929
 FOLDER_RE = re.compile(r"^(.+?)\s*\((\d{4})\)")
 VIDEO_EXTS = (".mkv", ".mp4", ".m4v", ".mov")
 
@@ -67,6 +76,10 @@ DEFAULT_CFG = {
     "inPlaceTemp": False,
     "defaultScanSource": "FOLDER",
     "minOutputBytes": 10 * MB,   # outputs smaller than this fail verification (real files only)
+    "minSaveMB": 100,            # skip plan entries whose estimated savings are below this (0 = no cutoff)
+    "radarrConfigPath": "",      # optional path to Radarr's config.xml (used by [F] Force Refresh)
+    "radarrUrl": "",             # optional Radarr URL (e.g. http://localhost:7878) for [F]
+    "radarrApiKey": "",          # optional Radarr API key for [F] (never printed or logged)
 }
 
 
@@ -75,9 +88,8 @@ class State:
         self.cfg = dict(DEFAULT_CFG)
         self.scan_source = "FOLDER"
         self.foreign = True
-        self.commentary = "COMMENTARY"   # COMMENTARY | ALL_EXTRA | OFF
+        self.commentary = "ALL_EXTRA"    # COMMENTARY | ALL_EXTRA | OFF
         self.lossless = True
-        self.subs = False                # OFF by default
         self.manual = True
         self.ffmpeg = None
         self.ffprobe = None
@@ -92,7 +104,8 @@ def load_config(path):
     try:
         with open(path, encoding="utf-8-sig") as f:
             loaded = json.load(f)
-        for k in ("libraryPath", "radarrAuditPath", "defaultScanSource"):
+        for k in ("libraryPath", "radarrAuditPath", "defaultScanSource", "radarrConfigPath",
+                  "radarrUrl", "radarrApiKey"):
             if loaded.get(k):
                 S.cfg[k] = str(loaded[k])
         for k in ("skipTitles", "keepAudioLangs", "keepSubtitleLangs"):
@@ -103,6 +116,8 @@ def load_config(path):
                 S.cfg[k] = bool(loaded[k])
         if loaded.get("minOutputBytes") is not None:
             S.cfg["minOutputBytes"] = int(loaded["minOutputBytes"])
+        if loaded.get("minSaveMB") is not None:
+            S.cfg["minSaveMB"] = max(0, int(loaded["minSaveMB"]))
     except Exception:
         print("WARNING: Could not parse %s, falling back to defaults." % path)
 
@@ -137,6 +152,54 @@ def fmt_span(sec):
     h, rem = divmod(sec, 3600)
     m, s = divmod(rem, 60)
     return "%02d:%02d:%02d" % (h, m, s) if h else "%02d:%02d" % (m, s)
+
+
+# ---- single-line, width-capped status readout (overwrites itself, never wraps) ----
+_status_active = False
+
+
+def term_width():
+    try:
+        w = shutil.get_terminal_size((120, 24)).columns
+    except Exception:
+        w = 120
+    return (w - 1) if w > 20 else 119
+
+
+def write_status(text):
+    global _status_active
+    w = term_width()
+    if len(text) > w:
+        text = text[:w]
+    sys.stdout.write("\r" + text.ljust(w))
+    sys.stdout.flush()
+    _status_active = True
+
+
+def clear_status():
+    global _status_active
+    if _status_active:
+        w = term_width()
+        sys.stdout.write("\r" + (" " * w) + "\r")
+        sys.stdout.flush()
+        _status_active = False
+
+
+def clear_screen():
+    if not sys.stdout.isatty():
+        return
+    if os.name == "nt":
+        os.system("cls")
+    else:
+        sys.stdout.write("\033[2J\033[H")
+        sys.stdout.flush()
+
+
+def is_real_video(st):
+    """True for actual video streams; False for embedded cover art (attached_pic)."""
+    if st.get("codec_type") != "video":
+        return False
+    return (st.get("disposition") or {}).get("attached_pic") != 1
 
 
 def free_space(path):
@@ -238,6 +301,41 @@ def target_spec(ch):
     return 1, 192, "EAC3 1.0 192k"
 
 
+def codec_tier(cn, pr):
+    """Quality tier used to rank competing English tracks (higher = better)."""
+    if re.match(r"^(truehd|mlp|flac|pcm_)", cn):
+        return 80
+    if cn == "dts":
+        if re.search("MA", pr):
+            return 80
+        if re.search("HRA", pr):
+            return 60
+        return 55
+    if cn == "eac3":
+        return 60
+    if cn == "ac3":
+        return 40
+    if cn in ("aac", "opus"):
+        return 25
+    return 10
+
+
+def rank_score(ch, cn, pr, est_kbps, is_atmos, is_def, a_idx, is_comm):
+    """ALL_EXTRA ranking: Atmos > channels > codec tier > bitrate; default flag / track order
+    are tiebreakers only; commentary is pushed to the bottom."""
+    br_bonus = min(30, int(max(0.0, est_kbps) // 50))
+    score = ch * 100 + codec_tier(cn, pr) + br_bonus
+    if is_atmos:
+        score += 500
+    if is_def:
+        score += 5
+    if a_idx == 0:
+        score += 2
+    if is_comm:
+        score -= 10000
+    return score
+
+
 def local_temp_dir():
     d = os.path.join(tempfile.gettempdir(), "dblspaceTemp")
     os.makedirs(d, exist_ok=True)
@@ -259,6 +357,41 @@ def load_plan():
 
 
 # ---------------------------------------------------------------- SCAN
+
+def enumerate_video_files(root):
+    """Recursive enumeration with a live counter so large libraries visibly make progress."""
+    found = []
+    t0 = time.time()
+    last = -1.0
+    seen = 0
+    errs = [0]
+
+    def on_err(_e):
+        errs[0] += 1
+
+    def show(force=False):
+        nonlocal last
+        now = time.time()
+        if force or now - last >= 0.3:
+            last = now
+            write_status("Preparing scan: enumerating video files... %s found (%s)" % (
+                "{:,}".format(len(found)), fmt_span(now - t0)))
+
+    show(True)
+    for dirpath, _dirs, files in os.walk(root, onerror=on_err):
+        for fn in files:
+            seen += 1
+            if fn.lower().endswith(VIDEO_EXTS) and ".opt_tmp" not in fn and ".opt_bak" not in fn:
+                found.append((dirpath, fn))
+            if seen % 100 == 0:
+                show()
+        show()
+    clear_status()
+    print("Enumerated %s video files under %s in %s" % ("{:,}".format(len(found)), root, fmt_span(time.time() - t0)))
+    if errs[0]:
+        print("  (%d folder(s) could not be read and were skipped)" % errs[0])
+    return found
+
 
 def gather_candidates():
     cands = []
@@ -307,36 +440,35 @@ def gather_candidates():
         if not os.path.isdir(root):
             print("Library path not found: %s" % root)
             return None
-        print("\nEnumerating video files under %s ..." % root)
-        for dirpath, _dirs, files in os.walk(root):
-            for fn in files:
-                if not fn.lower().endswith(VIDEO_EXTS) or ".opt_tmp" in fn or ".opt_bak" in fn:
-                    continue
-                t = os.path.splitext(fn)[0]
-                y = 0
-                m = FOLDER_RE.match(os.path.basename(dirpath))
-                if m:
-                    t, y = m.group(1).strip(), int(m.group(2))
-                cands.append({"path": os.path.join(dirpath, fn), "title": t, "year": y,
-                              "origLang": "Unknown", "rt": 100, "codecHint": ""})
+        print("\nPreparing scan: enumerating video files under %s ..." % root)
+        for dirpath, fn in enumerate_video_files(root):
+            t = os.path.splitext(fn)[0]
+            y = 0
+            m = FOLDER_RE.match(os.path.basename(dirpath))
+            if m:
+                t, y = m.group(1).strip(), int(m.group(2))
+            cands.append({"path": os.path.join(dirpath, fn), "title": t, "year": y,
+                          "origLang": "Unknown", "rt": 100, "codecHint": ""})
     cands.sort(key=lambda c: (str(c["title"]).lower(), c["year"]))
     return cands
 
 
 def analyze(info, m):
-    """Apply Rules A/B/C/S to one probed file. Returns a plan entry dict or None if clean."""
+    """Apply Rules A/B/C to one probed file. Returns a plan entry dict, None if clean,
+    or 'NOAUDIO'."""
     streams = info.get("streams") or []
     fmt = info.get("format") or {}
     dur = to_float(fmt.get("duration"), m["rt"] * 60)
-    v_count = sum(1 for s in streams if s.get("codec_type") == "video")
+    v_count = sum(1 for s in streams if is_real_video(s))
     a_streams = [s for s in streams if s.get("codec_type") == "audio"]
-    s_streams = [s for s in streams if s.get("codec_type") == "subtitle"]
     if not a_streams:
         return "NOAUDIO"
 
     orig_lower = str(m["origLang"]).lower()
     orig_codes = LANG_MAP.get(orig_lower, [])
     keep_audio = list(S.cfg["keepAudioLangs"])
+    yr = to_int(m.get("year"))
+    is_silent_era = 0 < yr <= SILENT_ERA_END
 
     tracks = []
     for a_idx, st in enumerate(a_streams):
@@ -347,19 +479,23 @@ def analyze(info, m):
         ch = to_int(st.get("channels"), 2)
         disp = st.get("disposition") or {}
         is_comm = bool(COMM_REGEX.search(tt)) or disp.get("comment") == 1 or disp.get("visual_impaired") == 1
+        is_score = (not is_comm) and bool(SCORE_REGEX.search(tt))
         is_def = disp.get("default") == 1
         is_atmos = S.cfg["preserveAtmos"] and (
             "Atmos" in pr or bool(re.search("Atmos", tt, re.I)) or
             (bool(re.search("Atmos", m["codecHint"], re.I)) and cn == "truehd"))
-        score = ch * 5 + (50 if is_def else 0) + (10 if a_idx == 0 else 0) - (1000 if is_comm else 0)
+        tb = track_bytes(st, dur)
+        est_kbps = (tb * 8.0) / (dur * 1000.0) if dur > 0 else 0
+        score = rank_score(ch, cn, pr, est_kbps, is_atmos, is_def, a_idx, is_comm)
         label = "%s/%s/%dch" % (lang, cn, ch)
         if pr:
             label += " (%s)" % pr
         if tt:
             label += " [%s]" % tt
         tracks.append({"aIdx": a_idx, "lang": lang, "channels": ch, "isComm": is_comm,
+                       "isScore": is_score,
                        "isLL": is_lossless(st), "isAtmos": is_atmos, "score": score,
-                       "bytes": track_bytes(st, dur), "label": label, "keep": True,
+                       "bytes": tb, "label": label, "keep": True,
                        "dropReason": "", "convert": False, "targetCh": 0, "targetKbps": 0,
                        "targetLabel": ""})
 
@@ -372,7 +508,8 @@ def analyze(info, m):
     # --- RULE A: Strip foreign dubs ---
     # Only count NON-commentary tracks when deciding whether a preferred/allowed language exists,
     # so a foreign film whose only English track is a commentary never loses its original audio.
-    if S.foreign and len(tracks) > 1:
+    # Silent-era films are skipped here entirely (their alternate scores must survive).
+    if S.foreign and len(tracks) > 1 and not is_silent_era:
         primary = next((t for t in tracks if not t["isComm"]), tracks[0])
         primary_lang = primary["lang"]
         if orig_lower == "english":
@@ -380,19 +517,19 @@ def analyze(info, m):
                 # Always preserve primary (Track 0 non-commentary) language so mislabeled foreign films keep native audio
                 allowed = keep_audio + [primary_lang]
                 for t in tracks:
-                    if t["lang"] not in allowed:
+                    if t["lang"] not in allowed and not t["isScore"]:
                         t["keep"], t["dropReason"] = False, "foreign dub"
         elif orig_codes:
             allowed = orig_codes + keep_audio + [primary_lang]
             if any(t["lang"] in allowed and not t["isComm"] for t in tracks):
                 for t in tracks:
-                    if t["lang"] not in allowed:
+                    if t["lang"] not in allowed and not t["isScore"]:
                         t["keep"], t["dropReason"] = False, "extra dub"
         elif orig_lower == "unknown":
             # Plain folder mode or missing origLang: preserve first non-commentary track's language + keepAudioLangs + untagged
             allowed = [primary_lang] + keep_audio + ["und"]
             for t in tracks:
-                if t["lang"] not in allowed:
+                if t["lang"] not in allowed and not t["isScore"]:
                     t["keep"], t["dropReason"] = False, "extra dub"
 
     # Safety: never drop every audio track, and never leave only commentary if a non-commentary track exists
@@ -405,24 +542,28 @@ def analyze(info, m):
 
     # --- RULE B: Strip commentary / redundant English tracks ---
     kept_now = kept()
-    if S.commentary == "COMMENTARY" and len(kept_now) > 1:
-        if any(not t["isComm"] for t in kept_now):
-            for t in kept_now:
+
+    def drop_comms(lst):
+        if any(not t["isComm"] for t in lst):
+            for t in lst:
                 if t["isComm"]:
                     t["keep"], t["dropReason"] = False, "commentary"
+
+    if is_silent_era:
+        # Silent-era films often carry several alternate musical scores: only drop explicit commentary tracks
+        if S.commentary != "OFF" and len(kept_now) > 1:
+            drop_comms(kept_now)
+    elif S.commentary == "COMMENTARY" and len(kept_now) > 1:
+        drop_comms(kept_now)
     elif S.commentary == "ALL_EXTRA" and len(kept_now) > 1:
-        eng = [t for t in kept_now if t["lang"] in ("eng", "en", "und")]
+        eng = [t for t in kept_now if t["lang"] in ("eng", "en", "und") and not t["isScore"]]
         if len(eng) > 1:
             be = best(eng)
             for t in eng:
                 if t["aIdx"] != be["aIdx"]:
                     t["keep"] = False
                     t["dropReason"] = "commentary" if t["isComm"] else "extra eng"
-        after = kept()
-        if any(not t["isComm"] for t in after):
-            for t in after:
-                if t["isComm"]:
-                    t["keep"], t["dropReason"] = False, "commentary"
+        drop_comms(kept())
 
     if not kept():
         tracks[0]["keep"], tracks[0]["dropReason"] = True, ""
@@ -441,29 +582,16 @@ def analyze(info, m):
                     est_save += diff
                     conv_count += 1
 
-    # --- OPTIONAL RULE S: Filter subtitle languages ---
-    kept_subs, dropped_subs = None, 0
-    if S.subs and s_streams:
-        ks = []
-        for s_idx, ss in enumerate(s_streams):
-            if (tag(ss, "language").lower() or "und") in S.cfg["keepSubtitleLangs"]:
-                ks.append(s_idx)
-            else:
-                dropped_subs += 1
-        if dropped_subs > 0:
-            kept_subs = ks
-
-    if not drop_list and conv_count == 0 and dropped_subs == 0:
+    # All embedded subtitles are always kept untouched (no subtitle filtering).
+    if not drop_list and conv_count == 0:
         return None
 
     if drop_list and conv_count:
         mode = "STRIP+CONVERT"
     elif drop_list:
         mode = "STRIP"
-    elif conv_count:
-        mode = "CONVERT"
     else:
-        mode = "SUBS"
+        mode = "CONVERT"
 
     return {
         "title": m["title"], "year": m["year"], "path": m["path"],
@@ -472,59 +600,64 @@ def analyze(info, m):
                   "ch": k["targetCh"], "kbps": k["targetKbps"], "targetLabel": k["targetLabel"],
                   "label": k["label"]} for k in kept_list],
         "dropped": [{"aIdx": d["aIdx"], "reason": d["dropReason"], "label": d["label"]} for d in drop_list],
-        "keptSubs": kept_subs, "droppedSubs": dropped_subs, "estSaveBytes": est_save,
+        "estSaveBytes": est_save,
         "_conv": conv_count,
     }
 
 
 def run_scan():
-    if not S.foreign and S.commentary == "OFF" and not S.lossless and not S.subs:
+    if not S.foreign and S.commentary == "OFF" and not S.lossless:
         print("\nAll rules are OFF. Enable at least one rule first.")
         return None
     cands = gather_candidates()
     if cands is None:
         return None
-    log_line("=== dblspace Scan started | Source=%s | Foreign=%s | Comm=%s | Lossless=%s | Subs=%s ===" % (
-        S.scan_source, S.foreign, S.commentary, S.lossless, S.subs))
+    log_line("=== dblspace Scan started | Source=%s | Foreign=%s | Comm=%s | Lossless=%s | minSaveMB=%s ===" % (
+        S.scan_source, S.foreign, S.commentary, S.lossless, S.cfg["minSaveMB"]))
     print("\nScanning %d unique movies with ffprobe (read-only)..." % len(cands))
     t0 = time.time()
     plan = []
-    missing = probe_err = skipped_fav = already_clean = combo = 0
+    missing = probe_err = skipped_fav = already_clean = combo = done_skipped = below_min = 0
+    min_save = int(S.cfg["minSaveMB"])
+    completed_paths, completed_titles = get_completed()
+    hit_bytes = 0
     for i, m in enumerate(cands, 1):
-        print("  [%3d/%d] %s (%s)... " % (i, len(cands), m["title"], m["year"]), end="", flush=True)
+        write_status("[%d/%d] Scanning: %s (%s) | Hits: %d (~%.2f GB) | Elapsed: %s" % (
+            i, len(cands), m["title"], m["year"], len(plan), hit_bytes / GB, fmt_span(time.time() - t0)))
         if should_skip_title(m["title"]):
-            print("SKIP (protected title)")
             log_line("SKIP_PROTECTED | %s (%s)" % (m["title"], m["year"]))
             skipped_fav += 1
             continue
+        # Skip files already completed (done list or OK / SKIP_NO_SAVINGS in the log) before ffprobe
+        if path_key(m["path"]) in completed_paths or ("%s (%s)" % (m["title"], m["year"])).lower() in completed_titles:
+            done_skipped += 1
+            continue
         if not os.path.isfile(m["path"]):
-            print("MISSING")
+            log_line("MISSING | %s (%s) | %s" % (m["title"], m["year"], m["path"]))
             missing += 1
             continue
         info = probe(m["path"])
         if info is None:
-            print("PROBE ERROR")
+            log_line("PROBE_ERROR | %s (%s) | %s" % (m["title"], m["year"], m["path"]))
             probe_err += 1
             continue
         entry = analyze(info, m)
-        if entry == "NOAUDIO":
-            print("NO AUDIO (skip)")
-            continue
-        if entry is None:
-            print("clean (skip)")
+        if entry == "NOAUDIO" or entry is None:
             already_clean += 1
+            continue
+        if min_save > 0 and entry["estSaveBytes"] < min_save * MB:
+            below_min += 1
             continue
         conv = entry.pop("_conv")
         if entry["mode"] == "STRIP+CONVERT":
             combo += 1
-        print("%s | drop %d, conv %d, subs-%d (~%s MB)" % (
-            entry["mode"], len(entry["dropped"]), conv, entry["droppedSubs"],
-            "{:,.0f}".format(entry["estSaveBytes"] / MB)))
+        hit_bytes += entry["estSaveBytes"]
         plan.append(entry)
-        log_line("PLAN | %s | %s (%s) | drop=%d conv=%d subsDrop=%d | estSaveMB=%.0f" % (
+        log_line("PLAN | %s | %s (%s) | drop=%d conv=%d | estSaveMB=%.0f" % (
             entry["mode"], m["title"], m["year"], len(entry["dropped"]), conv,
-            entry["droppedSubs"], entry["estSaveBytes"] / MB))
+            entry["estSaveBytes"] / MB))
 
+    clear_status()
     plan.sort(key=lambda e: -e["estSaveBytes"])
     with open(PLAN_PATH, "w", encoding="utf-8") as f:
         json.dump(plan, f, indent=2, ensure_ascii=False)
@@ -534,7 +667,9 @@ def run_scan():
     print("  Files to optimize     : %d  (%d get BOTH strip + convert in 1 pass!)" % (len(plan), combo))
     print("  Already clean/skipped : %d  (Protected: %d, Missing: %d, ProbeErr: %d)" % (
         already_clean, skipped_fav, missing, probe_err))
-    print("  Estimated space saved : ~%.2f GB" % tot)
+    print("  Already completed     : %d  (in done list or logged OK / SKIP_NO_SAVINGS)" % done_skipped)
+    print("  Below min savings     : %d  (under %d MB)" % (below_min, min_save))
+    print("  Estimated space saved : ~%.2f GB  (min cutoff: %d MB)" % (tot, min_save))
     print("  Plan saved to         : %s" % PLAN_PATH)
     print("=======================================================")
     return plan
@@ -552,14 +687,14 @@ def get_completed():
     if os.path.isfile(LOG_PATH):
         with open(LOG_PATH, encoding="utf-8-sig", errors="replace") as f:
             for line in f:
-                mm = re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} OK \| [^|]+ \| ([^|]+) \|", line)
+                mm = re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} (?:OK|SKIP_NO_SAVINGS) \| [^|]+ \| ([^|]+) \|", line)
                 if mm:
                     titles.add(mm.group(1).strip().lower())
     return paths, titles
 
 
 def copy_with_progress(src, dst):
-    """Buffered 4 MB stream copy with live percentage and MB/s feedback."""
+    """Buffered 4 MB stream copy with live percentage, MB/s and whole-second elapsed feedback."""
     total = os.path.getsize(src)
     copied = 0
     t0 = last = time.time()
@@ -576,16 +711,15 @@ def copy_with_progress(src, dst):
                 last = now
                 pct = copied * 100.0 / total if total else 100
                 mbps = (copied / MB) / (now - t0) if now - t0 > 0.05 else 0
-                sys.stdout.write("\r  Uploading: %5.1f%%  (%.2f / %.2f GB)  |  %.1f MB/s     " % (
-                    pct, copied / GB, total / GB, mbps))
-                sys.stdout.flush()
+                write_status("  Uploading: %5.1f%% (%.2f / %.2f GB) | %.1f MB/s | Elapsed: %s" % (
+                    pct, copied / GB, total / GB, mbps, fmt_span(now - t0)))
         fo.flush()
         os.fsync(fo.fileno())
     try:
         shutil.copystat(src, dst)
     except OSError:
         pass
-    print()
+    clear_status()
 
 
 def remove_quiet(p):
@@ -594,6 +728,110 @@ def remove_quiet(p):
             os.remove(p)
     except OSError:
         pass
+
+
+def run_ffmpeg_with_progress(args, total_dur):
+    """Run ffmpeg with -progress output parsed into one compact, width-capped status line.
+    Returns (exit_code, stderr_text)."""
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    err_buf = []
+
+    def drain():
+        try:
+            err_buf.append(proc.stderr.read())
+        except Exception:
+            pass
+
+    th = threading.Thread(target=drain, daemon=True)
+    th.start()
+    tot_str = fmt_span(total_dur) if total_dur and total_dur > 0 else "??:??"
+    cur_sec, cur_bytes, cur_speed = 0.0, 0, "..."
+    t0 = time.time()
+    try:
+        for raw in proc.stdout:
+            ln = raw.decode("utf-8", "replace").strip()
+            mm = re.match(r"^out_time=(\d+):(\d{2}):(\d{2})", ln)
+            if mm:
+                cur_sec = int(mm.group(1)) * 3600 + int(mm.group(2)) * 60 + int(mm.group(3))
+                continue
+            if ln.startswith("out_time_us=") or ln.startswith("out_time_ms="):
+                v = ln.split("=", 1)[1]
+                if cur_sec == 0 and v.lstrip("-").isdigit() and int(v) > 0:
+                    cur_sec = int(v) / 1e6
+                continue
+            mm = re.match(r"^total_size=(\d+)", ln)
+            if mm:
+                cur_bytes = int(mm.group(1))
+                continue
+            mm = re.match(r"^speed=\s*(\S+)", ln)
+            if mm:
+                sp = mm.group(1)
+                sm = re.match(r"^([\d.]+)x$", sp)
+                if sm:
+                    cur_speed = "%.1fx" % float(sm.group(1))
+                elif sp != "N/A":
+                    cur_speed = sp
+                continue
+            if ln in ("progress=continue", "progress=end"):
+                pct = min(100, int(cur_sec * 100.0 / total_dur)) if total_dur and total_dur > 0 else 0
+                sz = "%.2f GB" % (cur_bytes / GB) if cur_bytes >= GB else "%d MB" % int(cur_bytes / MB)
+                write_status("  Encoding: %s / %s (%d%%) | %s | %s | Elapsed: %s" % (
+                    fmt_span(cur_sec), tot_str, pct, sz, cur_speed, fmt_span(time.time() - t0)))
+        rc = proc.wait()
+    except BaseException:
+        try:
+            proc.kill()
+            proc.wait()
+        except Exception:
+            pass
+        clear_status()
+        raise
+    finally:
+        th.join(timeout=5)
+        try:
+            proc.stdout.close()
+            proc.stderr.close()
+        except Exception:
+            pass
+    clear_status()
+    err = b"".join(e for e in err_buf if e).decode("utf-8", "replace")
+    return rc, err
+
+
+def verify_output(local_out, path, p, expected_a, orig_size):
+    """Verify the optimized file. Returns (ok, detail). Cover-art (attached_pic) streams are not
+    counted as video, and the ORIGINAL on disk is re-probed with the same rules so plans built by
+    older versions (which counted cover art in vCount) still verify. Duration tolerance is 6 s."""
+    new_size = os.path.getsize(local_out)
+    v_info = probe(local_out)
+    if v_info is None:
+        return False, "ffprobe could not read the output file (size=%d)" % new_size
+    vs = v_info.get("streams") or []
+    new_v = sum(1 for s in vs if is_real_video(s))
+    new_v_all = sum(1 for s in vs if s.get("codec_type") == "video")
+    new_a = sum(1 for s in vs if s.get("codec_type") == "audio")
+    new_dur = to_float((v_info.get("format") or {}).get("duration"))
+    dur_diff = abs(new_dur - to_float(p.get("dur")))
+
+    exp_v = to_int(p.get("vCount"))
+    exp_v_all = -1
+    o_info = probe(path)
+    if o_info is not None:
+        os_ = o_info.get("streams") or []
+        exp_v = sum(1 for s in os_ if is_real_video(s))
+        exp_v_all = sum(1 for s in os_ if s.get("codec_type") == "video")
+        src_dur = to_float((o_info.get("format") or {}).get("duration"))
+        if src_dur > 0:
+            dur_diff = min(dur_diff, abs(new_dur - src_dur))
+
+    min_bytes = int(S.cfg["minOutputBytes"])
+    # Small originals (e.g. short clips) legitimately produce small outputs
+    size_ok = new_size > min_bytes or (orig_size <= min_bytes and new_size > 0)
+    v_match = (new_v == exp_v) or (exp_v_all >= 0 and new_v_all == exp_v_all) or (new_v_all == to_int(p.get("vCount")))
+    detail = "v=%d/%d (allVideo out=%d src=%d plan=%s) a=%d/%d durDiff=%ds size=%d" % (
+        new_v, exp_v, new_v_all, exp_v_all, p.get("vCount"), new_a, expected_a, int(round(dur_diff)), new_size)
+    ok = v_match and new_a == expected_a and dur_diff < 6.0 and size_ok
+    return ok, detail
 
 
 def run_optimize():
@@ -666,6 +904,15 @@ def run_optimize():
         if isinstance(drop_items, dict):
             drop_items = [drop_items]
         expected_a = len(kept_items)
+        plan_convs = sum(1 for k in kept_items if k.get("action") == "convert")
+        if p.get("mode") == "SUBS" or (not drop_items and plan_convs == 0):
+            # Old plan entry that would only strip subtitles: never re-copy a whole movie just for that
+            print("[%d/%d] SKIP (subtitles-only entry from an older plan; re-run [1] to rebuild): %s" % (
+                idx, len(plan), title_key))
+            log_line("SKIP_SUBS_ONLY | %s" % title_key)
+            remaining = max(0, remaining - orig_size)
+            skipped += 1
+            continue
 
         print("\n------------------------------------------------------------------")
         print("[%d/%d] %s  [%s]  (%.2f GB, est -%.0f MB)" % (
@@ -677,8 +924,6 @@ def run_optimize():
                 print("   KEEP    [COPY]         : %s" % k.get("label", ""))
         for d in drop_items:
             print("   DROP    [%-11s]  : %s" % (d.get("reason", ""), d.get("label", "")))
-        if to_int(p.get("droppedSubs")) > 0:
-            print("   SUBS    [FILTER]       : dropping %d non-kept subtitle tracks" % int(p["droppedSubs"]))
 
         if S.manual:
             ans = ask("Optimize this file? [Y]es / [N]o / [A]ll (Auto) / [Q]uit:").upper()
@@ -719,15 +964,12 @@ def run_optimize():
             skipped += 1
             continue
 
-        # Build single-pass ffmpeg command (video + kept subs copied untouched)
-        args = [S.ffmpeg, "-hide_banner", "-loglevel", "error", "-stats", "-y", "-i", path, "-map", "0:v"]
+        # Build single-pass ffmpeg command (video + ALL embedded subtitles copied untouched)
+        args = [S.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
+                "-y", "-i", path, "-map", "0:v"]
         for k in kept_items:
             args += ["-map", "0:a:%s" % k["aIdx"]]
-        if p.get("keptSubs") is not None:
-            for si in p["keptSubs"]:
-                args += ["-map", "0:s:%s" % si]
-        else:
-            args += ["-map", "0:s?"]
+        args += ["-map", "0:s?"]
         if not is_mp4:
             args += ["-map", "0:t?"]
         args += ["-map_metadata", "0", "-map_chapters", "0", "-c:v", "copy", "-c:s", "copy"]
@@ -745,8 +987,10 @@ def run_optimize():
 
         total_t0 = proc_t0 = time.time()
         print("  Running single-pass ffmpeg...")
-        rc = subprocess.run(args).returncode
+        rc, ff_err = run_ffmpeg_with_progress(args, to_float(p.get("dur")))
         if rc != 0 or not os.path.isfile(local_out):
+            if ff_err.strip():
+                print("  " + ff_err.strip().replace("\n", "\n  "))
             print("  FAILED (ffmpeg exit %d). Original untouched." % rc)
             log_line("FAIL_FFMPEG | %s | rc=%d" % (title_key, rc))
             remove_quiet(local_out)
@@ -754,28 +998,15 @@ def run_optimize():
             failed += 1
             continue
 
-        # Verify video count, audio count, duration, and non-trivial file size via ffprobe
+        # Verify video count (excluding cover art), audio count, duration, and non-trivial file size
         print("  Verifying output with ffprobe...")
-        v_info = probe(local_out)
+        v_ok, v_detail = verify_output(local_out, path, p, expected_a, orig_size)
         new_size = os.path.getsize(local_out)
-        v_ok = False
-        if v_info is not None:
-            vs = v_info.get("streams") or []
-            new_v = sum(1 for s in vs if s.get("codec_type") == "video")
-            new_a = sum(1 for s in vs if s.get("codec_type") == "audio")
-            new_dur = to_float((v_info.get("format") or {}).get("duration"))
-            dur_diff = abs(new_dur - to_float(p.get("dur")))
-            min_bytes = int(S.cfg["minOutputBytes"])
-            # Small originals (e.g. short clips) legitimately produce small outputs
-            size_ok = new_size > min_bytes or (orig_size <= min_bytes and new_size > 0)
-            if new_v == p.get("vCount") and new_a == expected_a and dur_diff < 3.0 and size_ok:
-                v_ok = True
-            else:
-                print("  VERIFY FAILED: v=%d/%s a=%d/%d durDiff=%.1fs size=%d" % (
-                    new_v, p.get("vCount"), new_a, expected_a, dur_diff, new_size))
+        if not v_ok:
+            print("  VERIFY FAILED: %s" % v_detail)
         proc_sec = time.time() - proc_t0
         if not v_ok:
-            log_line("FAIL_VERIFY | %s" % title_key)
+            log_line("FAIL_VERIFY | %s | VERIFY FAILED: %s" % (title_key, v_detail))
             remove_quiet(local_out)
             remaining -= orig_size
             failed += 1
@@ -866,12 +1097,186 @@ def run_optimize():
     print("====================================================")
 
 
+# ---------------------------------------------------------------- RADARR AUDIT REFRESH
+
+def radarr_config_candidates():
+    c = []
+    if S.cfg.get("radarrConfigPath"):
+        c.append(S.cfg["radarrConfigPath"])
+    if os.name == "nt":
+        c.append(os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "Radarr", "config.xml"))
+    else:
+        home = os.path.expanduser("~")
+        c += [os.path.join(home, ".config", "Radarr", "config.xml"),
+              "/var/lib/radarr/.config/Radarr/config.xml",
+              "/var/lib/radarr/config.xml",
+              "/config/config.xml",
+              os.path.join(home, "Library", "Application Support", "Radarr", "config.xml")]
+        c += sorted(glob.glob("/home/*/.config/Radarr/config.xml"))
+    out = []
+    for x in c:
+        if x not in out:
+            out.append(x)
+    return out
+
+
+def read_radarr_settings():
+    """Return (url, api_key, error). Config values radarrUrl / radarrApiKey win; otherwise read
+    Radarr's config.xml from common locations. The API key is never printed or logged."""
+    url = S.cfg.get("radarrUrl") or ""
+    key = S.cfg.get("radarrApiKey") or ""
+    if url and key:
+        return url.rstrip("/"), key, None
+    denied = []
+    tried = []
+    for cp in radarr_config_candidates():
+        if not os.path.isfile(cp):
+            continue
+        tried.append(cp)
+        try:
+            root = ET.parse(cp).getroot()
+        except PermissionError:
+            denied.append(cp)
+            continue
+        except (OSError, ET.ParseError) as e:
+            if isinstance(e, OSError) and getattr(e, "errno", None) == 13:
+                denied.append(cp)
+            continue
+        key = key or (root.findtext("ApiKey") or "").strip()
+        if not url:
+            port = (root.findtext("Port") or "7878").strip() or "7878"
+            base = (root.findtext("UrlBase") or "").strip().strip("/")
+            ssl_on = (root.findtext("EnableSsl") or "").strip().lower() == "true"
+            ssl_port = (root.findtext("SslPort") or "9898").strip() or "9898"
+            url = ("https://127.0.0.1:%s" % ssl_port) if ssl_on else ("http://127.0.0.1:%s" % port)
+            if base:
+                url += "/" + base
+        break
+    if not key:
+        if denied:
+            return None, None, "permission denied reading %s (run as administrator/root, or set radarrUrl + radarrApiKey in config.json)" % denied[0]
+        return None, None, "no Radarr API key found (looked for %s; or set radarrUrl + radarrApiKey in config.json)" % (
+            ", ".join(tried) if tried else "Radarr config.xml in the usual locations")
+    return (url or "http://127.0.0.1:7878").rstrip("/"), key, None
+
+
+def build_radarr_audit(movies):
+    """Classify Radarr /api/v3/movie records into the audit buckets the scanner reads."""
+    eng, forn, multi, ll = [], [], [], []
+    with_file = 0
+    eng_codes = ("eng", "en", "english")
+    lossless_rx = re.compile(r"truehd|dts-hd ma|dts-hd master|dts-hd hra|dtshd|flac|pcm|lpcm", re.I)
+    for m in movies:
+        if not isinstance(m, dict) or not m.get("hasFile") or not m.get("movieFile"):
+            continue
+        with_file += 1
+        mf = m["movieFile"]
+        mi = mf.get("mediaInfo") or {}
+        ol = m.get("originalLanguage") or {}
+        orig = str(ol.get("name")) if isinstance(ol, dict) and ol.get("name") else "Unknown"
+        rt = 100.0
+        if mi.get("runTime"):
+            parts = str(mi["runTime"]).split(":")
+            try:
+                if len(parts) == 3:
+                    rt = float(parts[0]) * 60 + float(parts[1]) + float(parts[2]) / 60
+                elif len(parts) == 2:
+                    rt = float(parts[0]) + float(parts[1]) / 60
+                elif len(parts) == 1:
+                    rt = float(parts[0])
+            except ValueError:
+                pass
+        if rt <= 0:
+            rt = 100.0
+        langs = []
+        if mi.get("audioLanguages"):
+            langs = [x.strip() for x in re.split(r"[/,;]", str(mi["audioLanguages"]).lower()) if x.strip()]
+        sc = to_int(mi.get("audioStreamCount"))
+        if sc <= 0:
+            sc = len(langs)
+        codec = str(mi.get("audioCodec") or "")
+        item = {"title": str(m.get("title") or ""), "year": m.get("year"), "path": str(mf.get("path") or ""),
+                "origLang": orig, "rt": round(rt, 2), "codec": codec, "streams": sc, "langs": ",".join(langs)}
+        is_eng = orig == "English"
+        foreign = [x for x in langs if x not in eng_codes and x not in ("und", "unknown", "")]
+        engl = [x for x in langs if x in eng_codes]
+        if is_eng and foreign:
+            eng.append(item)
+        if not is_eng and orig != "Unknown" and sc >= 3:
+            forn.append(item)
+        if is_eng and not foreign and (len(engl) >= 2 or (sc >= 2 and not langs)):
+            multi.append(item)
+        if lossless_rx.search(codec):
+            ll.append(item)
+    obj = {"generatedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "totalMoviesWithFile": with_file,
+           "engWithForeignDubs": eng, "foreignOver2Tracks": forn, "engMultiEngOnly": multi, "losslessFiles": ll}
+    summary = ("Refreshed Radarr audit: %d movies with files | lossless %d | English w/ foreign dubs %d | "
+               "foreign w/ 3+ tracks %d | multi-English %d" % (with_file, len(ll), len(eng), len(forn), len(multi)))
+    return obj, summary
+
+
+def refresh_radarr_audit():
+    """Rebuild the Radarr audit JSON from the live Radarr API."""
+    out_path = S.cfg["radarrAuditPath"] or os.path.join(SCRIPT_DIR, "dblspace_radarr_audit.json")
+    print("\nRefreshing Radarr audit -> %s ..." % out_path)
+    log_line("=== Radarr audit refresh started ===")
+    url, key, err = read_radarr_settings()
+    if err:
+        print("  ERROR: %s" % err)
+        log_line("RADARR_REFRESH_FAIL | %s" % err)
+        return False
+    try:
+        req = urllib.request.Request(url + "/api/v3/movie", headers={"X-Api-Key": key})
+        if url.lower().startswith("https"):
+            import ssl
+            ctx = ssl._create_unverified_context()
+            resp = urllib.request.urlopen(req, timeout=300, context=ctx)
+        else:
+            resp = urllib.request.urlopen(req, timeout=300)
+        with resp:
+            movies = json.loads(resp.read().decode("utf-8", "replace"))
+        if isinstance(movies, dict):
+            movies = [movies]
+    except Exception as e:
+        msg = str(e).replace(key, "***") if key else str(e)
+        print("  ERROR: Could not query Radarr API: %s" % msg)
+        log_line("RADARR_REFRESH_FAIL | api: %s" % msg)
+        return False
+    finally:
+        key = None
+    try:
+        obj, summary = build_radarr_audit(movies)
+        tmp = out_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, out_path)
+    except Exception as e:
+        print("  ERROR: Could not write audit: %s" % e)
+        log_line("RADARR_REFRESH_FAIL | write: %s" % e)
+        return False
+    S.cfg["radarrAuditPath"] = out_path
+    print("  %s" % summary)
+    log_line("RADARR_REFRESH_OK | %s" % summary)
+    return True
+
+
 # ---------------------------------------------------------------- MENU
 
 def menu():
+    clear_menu = True
+    menu_status = ""
     while True:
+        if clear_menu:
+            clear_screen()
+        clear_menu = True
+        ap = S.cfg["radarrAuditPath"]
         if S.scan_source == "RADARR":
-            src = "RADARR AUDIT (%s)" % S.cfg["radarrAuditPath"]
+            src = "RADARR AUDIT (%s)" % ap
+            try:
+                if ap and os.path.isfile(ap):
+                    src += " (audit from %s)" % datetime.fromtimestamp(os.path.getmtime(ap)).strftime("%b %d %H:%M")
+            except OSError:
+                pass
         elif S.cfg["libraryPath"]:
             src = "PLAIN FOLDER (%s)" % S.cfg["libraryPath"]
         else:
@@ -879,14 +1284,19 @@ def menu():
         print("\n================================================================")
         print("  DBLSPACE v%s - One-Pass Media Audio Optimizer (cross-platform)" % VERSION)
         print("================================================================")
-        print("  [F] Scan Source              : %s" % src)
+        if menu_status:
+            print("  %s" % menu_status)
+            print("----------------------------------------------------------------")
+        menu_status = ""
+        print("  [T] Scan Source              : %s" % src)
         print("  [A] Strip Foreign Dubs       : %s" % ("ON" if S.foreign else "OFF"))
         print("  [B] Commentary / Extra Eng   : %s" % S.commentary)
         print("  [C] Lossless -> EAC3         : %s  (preserves Atmos: %s)" % (
             "ON" if S.lossless else "OFF", "YES" if S.cfg["preserveAtmos"] else "NO"))
-        print("  [S] Filter Extra Subtitles   : %s" % ("ON" if S.subs else "OFF"))
         print("  [M] Manual Approve Mode      : %s" % ("ON (Y/N/A/Q)" if S.manual else "OFF (AUTO)"))
+        print("  Min savings cutoff           : %d MB" % int(S.cfg["minSaveMB"]))
         print("----------------------------------------------------------------")
+        print("  [F] Force Refresh Radarr Audit (re-read Radarr's current library)")
         print("  [1] Dry-Run SCAN (read-only ffprobe, builds combined plan)")
         print("  [2] Run ONE-PASS Optimizer (auto-resumes, skips done files)")
         print("  [Q] Quit")
@@ -895,25 +1305,43 @@ def menu():
             choice = input("Choice: ").strip().upper()
         except EOFError:
             break
-        if choice == "F":
-            ap = S.cfg["radarrAuditPath"]
-            S.scan_source = "RADARR" if (S.scan_source == "FOLDER" and ap and os.path.isfile(ap)) else "FOLDER"
+        if choice == "T":
+            have_audit = bool(ap) and os.path.isfile(ap)
+            S.scan_source = "RADARR" if (S.scan_source == "FOLDER" and have_audit) else "FOLDER"
+            menu_status = "Scan source: " + ("RADARR AUDIT" if S.scan_source == "RADARR" else "PLAIN FOLDER")
+            if S.scan_source == "FOLDER" and not have_audit:
+                menu_status += " (no Radarr audit file found; press [F] to build one)"
+        elif choice == "F":
+            ok = refresh_radarr_audit()
+            if ok:
+                menu_status = "Radarr audit refreshed. Press [1] to re-scan with it."
+                if S.scan_source != "RADARR":
+                    menu_status += " (Scan source is PLAIN FOLDER; press [T] to use the Radarr audit.)"
+            else:
+                menu_status = "Radarr audit refresh failed (see messages above / log). Existing audit left as-is."
+            clear_menu = False
         elif choice == "A":
             S.foreign = not S.foreign
+            menu_status = "Strip Foreign Dubs: " + ("ON" if S.foreign else "OFF")
         elif choice == "B":
             S.commentary = {"COMMENTARY": "ALL_EXTRA", "ALL_EXTRA": "OFF"}.get(S.commentary, "COMMENTARY")
+            menu_status = "Commentary / Extra Eng: " + S.commentary
         elif choice == "C":
             S.lossless = not S.lossless
-        elif choice == "S":
-            S.subs = not S.subs
+            menu_status = "Lossless -> EAC3: " + ("ON" if S.lossless else "OFF")
         elif choice == "M":
             S.manual = not S.manual
+            menu_status = "Manual Approve Mode: " + ("ON" if S.manual else "OFF (AUTO)")
         elif choice == "1":
             run_scan()
+            clear_menu = False   # keep the scan summary visible above the menu
         elif choice == "2":
             run_optimize()
+            clear_menu = False   # keep the run summary visible above the menu
         elif choice == "Q":
             break
+        else:
+            menu_status = "Unknown choice: %s" % choice
 
 
 def main():
@@ -922,9 +1350,14 @@ def main():
     ap.add_argument("--scan", action="store_true", help="run read-only scan and exit")
     ap.add_argument("--run", action="store_true", help="run optimizer on the saved plan and exit")
     ap.add_argument("--auto", action="store_true", help="disable Manual Approve mode (no per-file prompts)")
+    ap.add_argument("--min-save-mb", type=int, metavar="MB",
+                    help="skip files whose estimated savings are below MB (default: minSaveMB in config, 100)")
+    ap.add_argument("--version", action="version", version="dblspace " + VERSION)
     a = ap.parse_args()
 
     load_config(a.config or os.path.join(SCRIPT_DIR, "config.json"))
+    if a.min_save_mb is not None:
+        S.cfg["minSaveMB"] = max(0, a.min_save_mb)
     ap_path = S.cfg["radarrAuditPath"]
     if S.cfg["defaultScanSource"] == "RADARR" and ap_path and os.path.isfile(ap_path):
         S.scan_source = "RADARR"
@@ -949,6 +1382,7 @@ def main():
         else:
             menu()
     except KeyboardInterrupt:
+        clear_status()
         print("\nStopped by user.")
     return 0
 
