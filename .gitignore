@@ -6,3 +6,13 @@ dblspace.log
 *.opt_tmp*
 __pycache__/
 *.pyc
+notflix_tools_config.json
+notflix_audio_optimizer_config.json
+notflix_audio_optimizer_plan.json
+notflix_audio_optimizer_done.txt
+notflix_audio_optimizer_ignore.txt
+radarr_audio_audit.json
+Notflix_Audio_Optimizer.log
+Backup_Notflix_Movies.log
+Notflix_FourWay_Compare_output/
+Notflix_Junk_Removal_output/

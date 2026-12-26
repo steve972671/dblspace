@@ -1,0 +1,20 @@
+{
+  "libraryPath": "D:\\Movies",
+  "radarrAuditPath": "radarr_audio_audit.json",
+  "skipTitles": [],
+  "keepAudioLangs": [
+    "eng",
+    "en"
+  ],
+  "keepSubtitleLangs": [
+    "eng",
+    "en",
+    "spa",
+    "es",
+    "und"
+  ],
+  "preserveAtmos": true,
+  "defaultScanSource": "FOLDER",
+  "comedyPath": "",
+  "minSaveMB": 300
+}

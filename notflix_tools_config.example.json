@@ -1,0 +1,28 @@
+{
+  "libraryPath": "D:\\Movies",
+  "comedyPath": "",
+  "backup": {
+    "sourceMovies": "",
+    "destination": "B:\\Movie Backup",
+    "destinationAS": "",
+    "destinationTZ": "",
+    "destinationNumbers": "",
+    "destinationComedy": "",
+    "numbersFolder": "123456789",
+    "sourceComedy": ""
+  },
+  "compare": {
+    "moviesRoot": "",
+    "movieLibraryFolder": "",
+    "comedyFolder": "",
+    "useLetterFolders": false,
+    "numbersFolder": "123456789",
+    "plexUrl": "http://127.0.0.1:32400",
+    "plexLibraryName": "",
+    "plexPreferencesPath": "",
+    "radarrConfigPath": "",
+    "tmmHome": "",
+    "tmmData": "",
+    "mappedDrive": ""
+  }
+}

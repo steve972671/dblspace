@@ -1,5 +1,18 @@
 # Changelog
 
+## v3.0.0 - 2026-12-25
+
+Adds the Windows Notflix Tools suite next to the existing dblspace optimizer. `dblspace.py`, `dblspace.ps1`, and `dblspace.bat` are unchanged from v2.1.0.
+
+- `Notflix_Tools.bat` / `Notflix_Tools.ps1`: menu launcher for the suite.
+- `Notflix_Audio_Optimizer.ps1` (v2.2): Windows audio optimizer with the v2.1.0 feature set, an optional extra folder (`comedyPath`) that is scanned alongside the library, and shared retry/skip/menu error prompts. Library paths and `skipTitles` come from `notflix_audio_optimizer_config.json`; the defaults are empty. The temp folder goes on whichever fixed drive has the most free space.
+- `Backup_Notflix_Movies.ps1`: non-destructive robocopy backup for letter-folder libraries, with Manual Approve, dry-run preview, per-section runs, and optional split destinations. Sources and destinations come from `notflix_tools_config.json`.
+- `Notflix_FourWay_Compare.ps1`: read-only comparison of Plex, tinyMediaManager, Radarr, and the folders on disk. Plex library name, server URL, and folder layout are configurable.
+- `remove_foreign_subs.ps1`: dry-run listing of subtitle files that are not English or Spanish. English or Spanish files are kept even if the name has another language code, and words from the movie title are not treated as a language.
+- `Notflix_Junk_Removal.ps1`: dry-run listing of screenshots, release-site text files, samples, and trailers, without flagging movies whose titles contain those words.
+- `Notflix_ErrorPrompt.ps1`: shared retry / skip / back-to-menu prompt.
+- Added `notflix_tools_config.example.json` and `notflix_audio_optimizer_config.example.json`. Runtime configs, plans, logs, and reports are ignored by git.
+
 ## v2.1.0 - 2026-12-20
 
 Python port (`dblspace.py`) of the v2.2 improvements from the Windows optimizer. `dblspace.ps1` is unchanged.
